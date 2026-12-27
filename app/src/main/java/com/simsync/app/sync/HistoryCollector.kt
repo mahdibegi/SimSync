@@ -23,7 +23,7 @@ object HistoryCollector {
         try {
             ctx.contentResolver.query(
                 Telephony.Sms.CONTENT_URI,
-                arrayOf("_id", "address", "body", "date", "type", "sub_id"),
+                arrayOf("_id", "address", "body", "date", "type", "sub_id", "thread_id"),
                 null, null, "date DESC LIMIT $limit"
             )?.use { c ->
                 while (c.moveToNext()) {
@@ -35,12 +35,19 @@ object HistoryCollector {
                             .put("date", c.getLong(3))
                             .put("type", c.getInt(4))
                             .put("sub", c.getInt(5))
+                            .put("threadId", c.getLong(6))
                     )
                 }
             }
         } catch (_: Throwable) {
         }
         return arr
+    }
+
+    fun threadIdFor(ctx: Context, address: String): Long = try {
+        Telephony.Threads.getOrCreateThreadId(ctx, address)
+    } catch (_: Throwable) {
+        -1L
     }
 
     fun callLog(ctx: Context, limit: Int = 100): JSONArray {

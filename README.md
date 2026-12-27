@@ -11,6 +11,10 @@ iPhone over a direct Bluetooth LE link — end-to-end encrypted, no server, no l
 - SMS you write on the iPhone are sent from this phone's SIM (`sms.send`, dual-SIM aware via `sub`)
 - Calls you start on the iPhone dial from this phone (`call.dial`)
 - A live call can be answered, ended, muted and put on speaker from the iPhone (`call.answer`, `call.hangup`, `call.mute`, `call.speaker`, `call.console`)
+- MMS are mirrored with their text and attachment list (`mms.in`, `history.snapshot`), and an attachment is
+  streamed in base64 chunks on request (`mms.part.req` → `mms.part`); images are downscaled to 900 px JPEG
+- Group threads keep their Android thread id, senders and participants, so they arrive as one conversation
+  on the iPhone; a reply goes out from this SIM to every participant (`sms.send` with `participants`)
 
 ## Pairing
 

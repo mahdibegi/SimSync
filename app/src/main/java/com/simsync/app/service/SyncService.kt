@@ -7,8 +7,12 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.database.ContentObserver
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.util.Base64
 import androidx.core.app.NotificationCompat
 import com.simsync.app.App
 import com.simsync.app.MainActivity
@@ -18,6 +22,7 @@ import com.simsync.app.core.Store
 import com.simsync.app.sync.CallControl
 import com.simsync.app.sync.CallMonitor
 import com.simsync.app.sync.HistoryCollector
+import com.simsync.app.sync.MmsCollector
 import com.simsync.app.sync.Outbound
 import com.simsync.app.sync.SmsReceiver
 import org.json.JSONArray
@@ -29,6 +34,8 @@ class SyncService : Service(), BleSync.Listener {
     private var ble: BleSync? = null
     private var smsReceiver: SmsReceiver? = null
     private var callMonitor: CallMonitor? = null
+    private var mmsObserver: ContentObserver? = null
+    private var lastMmsId: Long = 0L
     @Volatile private var callActive = false
     @Volatile private var ringing = false
 
@@ -71,6 +78,18 @@ class SyncService : Service(), BleSync.Listener {
         monitor.start()
         callMonitor = monitor
 
+        lastMmsId = MmsCollector.latestId(this)
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                Thread { pushNewMms() }.start()
+            }
+        }
+        try {
+            contentResolver.registerContentObserver(android.provider.Telephony.Mms.CONTENT_URI, true, observer)
+            mmsObserver = observer
+        } catch (_: Throwable) {
+        }
+
         val ok = b.start()
         SyncState.advertising.value = ok
         SyncState.running.value = true
@@ -87,7 +106,41 @@ class SyncService : Service(), BleSync.Listener {
                 .put("date", date)
                 .put("sub", sub)
                 .put("name", name)
+                .put("threadId", HistoryCollector.threadIdFor(this, address))
         )
+    }
+
+    /** Sends any MMS that arrived since the last check. Runs on a background thread. */
+    private fun pushNewMms() {
+        val b = ble ?: return
+        try {
+            val fresh = MmsCollector.since(this, lastMmsId)
+            for (i in 0 until fresh.length()) {
+                val mms = fresh.getJSONObject(i)
+                val id = mms.optLong("id")
+                if (id > lastMmsId) lastMmsId = id
+                b.send("mms.in", decorate(mms))
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Adds contact names for the participants so the iPhone can show them. */
+    private fun decorate(mms: JSONObject): JSONObject {
+        val names = JSONObject()
+        val from = mms.optString("from")
+        if (from.isNotBlank()) names.put(from, HistoryCollector.contact(this, from).optString("name"))
+        val to = mms.optJSONArray("to")
+        if (to != null) {
+            for (i in 0 until to.length()) {
+                val addr = to.optString(i)
+                if (addr.isNotBlank() && !names.has(addr)) {
+                    names.put(addr, HistoryCollector.contact(this, addr).optString("name"))
+                }
+            }
+        }
+        mms.put("names", names)
+        return mms
     }
 
     override fun onPeerConnected(connected: Boolean) {
@@ -107,7 +160,8 @@ class SyncService : Service(), BleSync.Listener {
                 b.send("hello", JSONObject().put("id", Store.deviceId).put("name", Build.MODEL))
             }
             "history.req" -> pushHistory()
-            "sms.send" -> Outbound.sendSms(this, json)
+            "sms.send" -> Outbound.sendReply(this, json)
+            "mms.part.req" -> sendMmsPart(json)
             "call.dial" -> Outbound.dial(this, json)
             "call.answer" -> {
                 if (!CallControl.answer(this)) {
@@ -167,10 +221,53 @@ class SyncService : Service(), BleSync.Listener {
 
     private fun pushHistory() {
         val b = ble ?: return
-        val payload = JSONObject()
-            .put("sms", HistoryCollector.sms(this, 50))
-            .put("calls", HistoryCollector.callLog(this, 100))
-        b.send("history.snapshot", payload)
+        Thread {
+            try {
+                val payload = JSONObject()
+                    .put("sms", HistoryCollector.sms(this, 50))
+                    .put("calls", HistoryCollector.callLog(this, 100))
+                val mms = JSONArray()
+                val recent = MmsCollector.list(this, 40)
+                for (i in 0 until recent.length()) mms.put(decorate(recent.getJSONObject(i)))
+                payload.put("mms", mms)
+                b.send("history.snapshot", payload)
+            } catch (_: Throwable) {
+            }
+        }.start()
+    }
+
+    /** Reads one MMS attachment and streams it to the iPhone in base64 chunks. */
+    private fun sendMmsPart(json: JSONObject) {
+        val b = ble ?: return
+        val partId = json.optLong("partId", -1L)
+        val mmsId = json.optLong("mmsId", -1L)
+        if (partId <= 0) return
+        Thread {
+            try {
+                val (mime, bytes) = MmsCollector.part(this, partId) ?: run {
+                    b.send("mms.part.error", JSONObject().put("partId", partId).put("reason", "unreadable"))
+                    return@Thread
+                }
+                val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                val chunk = 24000
+                val total = maxOf(1, (encoded.length + chunk - 1) / chunk)
+                for (i in 0 until total) {
+                    val start = i * chunk
+                    val end = minOf(encoded.length, start + chunk)
+                    b.send(
+                        "mms.part",
+                        JSONObject()
+                            .put("partId", partId)
+                            .put("mmsId", mmsId)
+                            .put("mime", mime)
+                            .put("index", i)
+                            .put("total", total)
+                            .put("data", encoded.substring(start, end))
+                    )
+                }
+            } catch (_: Throwable) {
+            }
+        }.start()
     }
 
     private fun buildNotification(): Notification {
@@ -193,6 +290,11 @@ class SyncService : Service(), BleSync.Listener {
         } catch (_: Throwable) {
         }
         callMonitor?.stop()
+        try {
+            mmsObserver?.let { contentResolver.unregisterContentObserver(it) }
+        } catch (_: Throwable) {
+        }
+        mmsObserver = null
         ble?.stop()
         SyncState.running.value = false
         SyncState.connected.value = false

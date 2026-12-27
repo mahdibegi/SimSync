@@ -27,6 +27,43 @@ object Outbound {
         }
     }
 
+    /**
+     * Sends a reply to a group thread, or to a single sender. [participants] is
+     * present for group threads; a plain SMS goes out when it is absent.
+     */
+    fun sendReply(ctx: Context, json: JSONObject) {
+        if (ctx.checkSelfPermission(android.Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) return
+        try {
+            val body = json.getString("body")
+            val sub = json.optInt("sub", -1)
+            val participants = json.optJSONArray("participants")
+            if (participants != null && participants.length() > 1) {
+                sendGroupSms(ctx, participants, body, sub)
+                // Modern Android sends a group reply as an MMS, which needs the phone's
+                // default SMS app to pick it up; the SMS copies above reach every member.
+                return
+            }
+            val number = if (participants != null && participants.length() == 1)
+                participants.getString(0) else json.getString("number")
+            sendSms(ctx, JSONObject().put("number", number).put("body", body).put("sub", sub))
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun sendGroupSms(ctx: Context, participants: org.json.JSONArray, body: String, sub: Int) {
+        val sm = pickSmsManager(sub)
+        val parts = sm.divideMessage(body)
+        for (i in 0 until participants.length()) {
+            val number = participants.optString(i)
+            if (number.isBlank()) continue
+            try {
+                if (parts.size <= 1) sm.sendTextMessage(number, null, body, null, null)
+                else sm.sendMultipartTextMessage(number, null, parts, null, null)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     fun dial(ctx: Context, json: JSONObject) {
         if (ctx.checkSelfPermission(android.Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) return
         try {
