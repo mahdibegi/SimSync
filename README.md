@@ -19,6 +19,9 @@ iPhone over a direct Bluetooth LE link — end-to-end encrypted, no server, no l
   order when it returns; a watchdog re-arms BLE advertising every minute, on disconnect, and when
   Bluetooth is switched back on. The foreground service is sticky, restarts on task removal, on boot and
   after an update, and the app offers the battery-optimisation exemption so Doze does not pause it.
+- Sync settings live on the Android phone and are edited from the iPhone (`settings.req`, `settings.set`,
+  `settings.state`): the default SIM used for replies, silent contacts whose messages and calls are not
+  mirrored, and toggles for syncing SMS, calls and contact names/photos.
 
 ## Pairing
 

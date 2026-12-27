@@ -75,12 +75,14 @@ object Outbound {
         }
     }
 
-    private fun pickSmsManager(sub: Int): SmsManager =
-        if (sub > 0) {
+    private fun pickSmsManager(sub: Int): SmsManager {
+        val chosen = if (sub > 0) sub else com.simsync.app.core.Store.defaultSim
+        return if (chosen > 0) {
             try {
-                SmsManager.getSmsManagerForSubscriptionId(sub)
+                SmsManager.getSmsManagerForSubscriptionId(chosen)
             } catch (_: Throwable) {
                 SmsManager.getDefault()
             }
         } else SmsManager.getDefault()
+    }
 }

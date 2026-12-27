@@ -77,6 +77,7 @@ object HistoryCollector {
 
     fun contact(ctx: Context, number: String): JSONObject {
         val out = JSONObject().put("number", number).put("name", "").put("photo", "")
+        if (!com.simsync.app.core.Store.syncContacts) return out
         if (!granted(ctx, android.Manifest.permission.READ_CONTACTS) || number.isBlank()) return out
         try {
             val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(number))

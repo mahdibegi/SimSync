@@ -74,6 +74,54 @@ object Store {
             null
         }
     }
+
+    // MARK: Sync settings
+
+    /** Subscription id used for replies; -1 means the phone's default SIM. */
+    var defaultSim: Int
+        get() = prefs.getInt("defaultSim", -1)
+        set(v) = prefs.edit().putInt("defaultSim", v).apply()
+
+    var syncSms: Boolean
+        get() = prefs.getBoolean("syncSms", true)
+        set(v) = prefs.edit().putBoolean("syncSms", v).apply()
+
+    var syncCalls: Boolean
+        get() = prefs.getBoolean("syncCalls", true)
+        set(v) = prefs.edit().putBoolean("syncCalls", v).apply()
+
+    var syncContacts: Boolean
+        get() = prefs.getBoolean("syncContacts", true)
+        set(v) = prefs.edit().putBoolean("syncContacts", v).apply()
+
+    /** Last 8 digits, so +98 912… and 0912… count as the same number. */
+    fun normalize(number: String): String {
+        val digits = number.filter { it.isDigit() }
+        return if (digits.length > 8) digits.takeLast(8) else digits
+    }
+
+    fun silentContacts(): Set<String> =
+        (prefs.getStringSet("silent", emptySet()) ?: emptySet()).toSet()
+
+    fun setSilent(numbers: Set<String>) {
+        val clean = numbers.map { normalize(it) }.filter { it.isNotEmpty() }.toSet()
+        prefs.edit().putStringSet("silent", clean).apply()
+    }
+
+    fun addSilent(number: String) {
+        val key = normalize(number)
+        if (key.isEmpty()) return
+        setSilent(silentContacts() + key)
+    }
+
+    fun removeSilent(number: String) {
+        setSilent(silentContacts() - normalize(number))
+    }
+
+    fun isSilent(number: String): Boolean {
+        val key = normalize(number)
+        return key.isNotEmpty() && silentContacts().contains(key)
+    }
 }
 
 private object KeyPairFactory {

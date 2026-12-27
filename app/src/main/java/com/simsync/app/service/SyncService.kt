@@ -27,6 +27,7 @@ import com.simsync.app.sync.CallMonitor
 import com.simsync.app.sync.HistoryCollector
 import com.simsync.app.sync.MmsCollector
 import com.simsync.app.sync.Outbound
+import com.simsync.app.sync.SimSettings
 import com.simsync.app.sync.SmsReceiver
 import org.json.JSONArray
 import org.json.JSONObject
@@ -97,7 +98,12 @@ class SyncService : Service(), BleSync.Listener {
 
         val monitor = CallMonitor(
             this,
-            emit = { type, payload -> dispatch(type, payload) },
+            emit = { type, payload ->
+                // Calls are only mirrored when the user allows call events, and a
+                // silent contact's calls stay private too.
+                val number = payload.optString("number")
+                if (Store.syncCalls && !Store.isSilent(number)) dispatch(type, payload)
+            },
             onState = { state, number -> onCallState(state, number) }
         )
         monitor.start()
@@ -181,6 +187,7 @@ class SyncService : Service(), BleSync.Listener {
     }
 
     private fun onIncomingSms(address: String, body: String, date: Long, sub: Int) {
+        if (!Store.syncSms || Store.isSilent(address)) return
         val name = HistoryCollector.contact(this, address).optString("name")
         dispatch(
             "sms.in",
@@ -202,7 +209,9 @@ class SyncService : Service(), BleSync.Listener {
                 val mms = fresh.getJSONObject(i)
                 val id = mms.optLong("id")
                 if (id > lastMmsId) lastMmsId = id
-                dispatch("mms.in", decorate(mms))
+                if (Store.syncSms && !Store.isSilent(mms.optString("from"))) {
+                    dispatch("mms.in", decorate(mms))
+                }
             }
         } catch (_: Throwable) {
         }
@@ -269,7 +278,16 @@ class SyncService : Service(), BleSync.Listener {
                 sendCallConsole(!ok || CallControl.isMuted(this) == muted)
             }
             "call.state.req" -> sendCallConsole(true)
+            "settings.req" -> sendSettings()
+            "settings.set" -> {
+                SimSettings.apply(this, json)
+                sendSettings()
+            }
         }
+    }
+
+    private fun sendSettings() {
+        ble?.send("settings.state", SimSettings.state(this))
     }
 
     /** Tells the iPhone what the call console on this phone is currently doing. */
@@ -285,6 +303,7 @@ class SyncService : Service(), BleSync.Listener {
     }
 
     private fun onCallState(state: Int, number: String) {
+        if (!Store.syncCalls) return
         when (state) {
             android.telephony.TelephonyManager.CALL_STATE_OFFHOOK -> {
                 callActive = true
@@ -309,16 +328,46 @@ class SyncService : Service(), BleSync.Listener {
         Thread {
             try {
                 val payload = JSONObject()
-                    .put("sms", HistoryCollector.sms(this, 50))
-                    .put("calls", HistoryCollector.callLog(this, 100))
-                val mms = JSONArray()
-                val recent = MmsCollector.list(this, 40)
-                for (i in 0 until recent.length()) mms.put(decorate(recent.getJSONObject(i)))
-                payload.put("mms", mms)
+                if (Store.syncSms) {
+                    payload.put("sms", visibleSms(HistoryCollector.sms(this, 50)))
+                    val mms = JSONArray()
+                    val recent = MmsCollector.list(this, 40)
+                    for (i in 0 until recent.length()) {
+                        val m = recent.getJSONObject(i)
+                        if (!Store.isSilent(m.optString("from"))) mms.put(decorate(m))
+                    }
+                    payload.put("mms", mms)
+                } else {
+                    payload.put("sms", JSONArray()).put("mms", JSONArray())
+                }
+                payload.put("calls", if (Store.syncCalls) visibleCalls(HistoryCollector.callLog(this, 100)) else JSONArray())
                 b.send("history.snapshot", payload)
             } catch (_: Throwable) {
             }
         }.start()
+    }
+
+    /** Drops messages from silent contacts out of a snapshot. */
+    private fun visibleSms(arr: JSONArray): JSONArray {
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val address = item.optString("address")
+            if (Store.isSilent(address)) continue
+            // A group thread is silenced only when every participant is silent.
+            out.put(item)
+        }
+        return out
+    }
+
+    private fun visibleCalls(arr: JSONArray): JSONArray {
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            if (Store.isSilent(item.optString("number"))) continue
+            out.put(item)
+        }
+        return out
     }
 
     /** Reads one MMS attachment and streams it to the iPhone in base64 chunks. */
