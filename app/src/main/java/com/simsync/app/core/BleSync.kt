@@ -51,6 +51,12 @@ class BleSync(private val ctx: Context, private val listener: Listener) {
     @Volatile var advertising = false
         private set
 
+    /** True once a peer is attached and notifications are enabled. */
+    val isConnected: Boolean get() = peer != null && toPhone != null
+
+    /** Raised whenever the advertising state changes, so the service can heal it. */
+    var onAdvertisingChanged: ((Boolean) -> Unit)? = null
+
     private val callback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
@@ -60,6 +66,8 @@ class BleSync(private val ctx: Context, private val listener: Listener) {
                     peer = null
                     queue.clear()
                     listener.onPeerConnected(false)
+                    // Older stacks drop advertising when a connection ends; put it back.
+                    if (!advertising && gattServer != null) restartAdvertising()
                 }
             }
         }
@@ -165,15 +173,27 @@ class BleSync(private val ctx: Context, private val listener: Listener) {
             adv.startAdvertising(settings, data, object : AdvertiseCallback() {
                 override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
                     advertising = true
+                    onAdvertisingChanged?.invoke(true)
                 }
 
                 override fun onStartFailure(errorCode: Int) {
                     advertising = false
+                    onAdvertisingChanged?.invoke(false)
                 }
             })
         } catch (_: Throwable) {
             advertising = false
+            onAdvertisingChanged?.invoke(false)
         }
+    }
+
+    /** Re-arms advertising after the stack dropped it, without rebuilding the server. */
+    @SuppressLint("MissingPermission")
+    fun restartAdvertising(): Boolean {
+        val adapter = manager?.adapter ?: return false
+        if (!adapter.isEnabled) return false
+        startAdvertising(adapter)
+        return advertising
     }
 
     @SuppressLint("MissingPermission")
@@ -195,7 +215,9 @@ class BleSync(private val ctx: Context, private val listener: Listener) {
         advertising = false
     }
 
+    /** Returns false when there is no live link, so the caller can queue the message. */
     fun send(type: String, payload: JSONObject): Boolean {
+        if (!isConnected) return false
         val keys = Store.keys() ?: return false
         return try {
             val plain = Proto.encode(type, payload.toString())

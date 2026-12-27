@@ -4,6 +4,8 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -18,6 +20,7 @@ import com.simsync.app.App
 import com.simsync.app.MainActivity
 import com.simsync.app.R
 import com.simsync.app.core.BleSync
+import com.simsync.app.core.Outbox
 import com.simsync.app.core.Store
 import com.simsync.app.sync.CallControl
 import com.simsync.app.sync.CallMonitor
@@ -36,6 +39,16 @@ class SyncService : Service(), BleSync.Listener {
     private var callMonitor: CallMonitor? = null
     private var mmsObserver: ContentObserver? = null
     private var lastMmsId: Long = 0L
+    private var btReceiver: BroadcastReceiver? = null
+    private val watchdog = Handler(Looper.getMainLooper())
+    private val watchdogTask = object : Runnable {
+        override fun run() {
+            if (ble != null) {
+                if (!advertisingNow()) forceRestartLink()
+            }
+            watchdog.postDelayed(this, WATCHDOG_MS)
+        }
+    }
     @Volatile private var callActive = false
     @Volatile private var ringing = false
 
@@ -44,6 +57,7 @@ class SyncService : Service(), BleSync.Listener {
     override fun onCreate() {
         super.onCreate()
         Store.init(this)
+        Outbox.init(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -56,11 +70,20 @@ class SyncService : Service(), BleSync.Listener {
         return START_STICKY
     }
 
+    /** The system may kill a sticky service to reclaim memory; put the link back. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (Store.isPaired) startForegroundService(Intent(this, SyncService::class.java))
+        super.onTaskRemoved(rootIntent)
+    }
+
+    private fun advertisingNow(): Boolean = ble?.advertising == true
+
     private fun startEngine() {
         if (ble != null) return
         val b = BleSync(this, this)
         ble = b
         SyncState.ble = b
+        b.onAdvertisingChanged = { on -> SyncState.advertising.value = on }
 
         val filter = IntentFilter("android.provider.Telephony.SMS_RECEIVED")
         val recv = SmsReceiver { address, body, date, sub -> onIncomingSms(address, body, date, sub) }
@@ -70,9 +93,11 @@ class SyncService : Service(), BleSync.Listener {
         } catch (_: Throwable) {
         }
 
+        registerBluetoothReceiver()
+
         val monitor = CallMonitor(
             this,
-            emit = { type, payload -> b.send(type, payload) },
+            emit = { type, payload -> dispatch(type, payload) },
             onState = { state, number -> onCallState(state, number) }
         )
         monitor.start()
@@ -93,12 +118,71 @@ class SyncService : Service(), BleSync.Listener {
         val ok = b.start()
         SyncState.advertising.value = ok
         SyncState.running.value = true
+        watchdog.removeCallbacks(watchdogTask)
+        watchdog.postDelayed(watchdogTask, WATCHDOG_MS)
+    }
+
+    /** Bluetooth was turned off and on again: rebuild the server and advertise. */
+    private fun registerBluetoothReceiver() {
+        val filter = IntentFilter(android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED)
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                val state = intent.getIntExtra(android.bluetooth.BluetoothAdapter.EXTRA_STATE, -1)
+                if (state == android.bluetooth.BluetoothAdapter.STATE_ON) {
+                    forceRestartLink()
+                } else if (state == android.bluetooth.BluetoothAdapter.STATE_TURNING_OFF) {
+                    SyncState.advertising.value = false
+                }
+            }
+        }
+        try {
+            registerReceiver(receiver, filter)
+            btReceiver = receiver
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Re-arms advertising, rebuilding the GATT server when the stack lost it. */
+    private fun forceRestartLink() {
+        val b = ble ?: return
+        if (b.isConnected) {
+            // Keep the live link; only advertising needs re-arming.
+            b.restartAdvertising()
+            SyncState.advertising.value = b.advertising
+            return
+        }
+        if (!b.start()) {
+            // Server could not be rebuilt; retry on the next watchdog tick.
+            return
+        }
+        SyncState.advertising.value = b.advertising
+        SyncState.connected.value = false
+    }
+
+    /**
+     * Sends now when the link is live, otherwise parks the message in the outbox
+     * so it goes out in order once the iPhone is back in range. Very large
+     * payloads (attachment chunks, history) are not parked.
+     */
+    private fun dispatch(type: String, payload: JSONObject): Boolean {
+        val b = ble
+        if (b != null && b.isConnected && b.send(type, payload)) return true
+        val size = payload.toString().length
+        if (size <= OUTBOX_MAX_CHARS) Outbox.add(type, payload)
+        return false
+    }
+
+    private fun flushOutbox() {
+        Outbox.drain { type, payload ->
+            val b = ble ?: return@drain false
+            if (!b.isConnected) return@drain false
+            b.send(type, payload)
+        }
     }
 
     private fun onIncomingSms(address: String, body: String, date: Long, sub: Int) {
-        val b = ble ?: return
         val name = HistoryCollector.contact(this, address).optString("name")
-        b.send(
+        dispatch(
             "sms.in",
             JSONObject()
                 .put("address", address)
@@ -112,14 +196,13 @@ class SyncService : Service(), BleSync.Listener {
 
     /** Sends any MMS that arrived since the last check. Runs on a background thread. */
     private fun pushNewMms() {
-        val b = ble ?: return
         try {
             val fresh = MmsCollector.since(this, lastMmsId)
             for (i in 0 until fresh.length()) {
                 val mms = fresh.getJSONObject(i)
                 val id = mms.optLong("id")
                 if (id > lastMmsId) lastMmsId = id
-                b.send("mms.in", decorate(mms))
+                dispatch("mms.in", decorate(mms))
             }
         } catch (_: Throwable) {
         }
@@ -148,6 +231,8 @@ class SyncService : Service(), BleSync.Listener {
         if (connected) {
             ble?.send("hello", JSONObject().put("id", Store.deviceId).put("name", Build.MODEL))
             SyncState.lastEvent.value = "peer_connected"
+            // Anything produced while the iPhone was away goes out now, oldest first.
+            flushOutbox()
         }
     }
 
@@ -165,12 +250,12 @@ class SyncService : Service(), BleSync.Listener {
             "call.dial" -> Outbound.dial(this, json)
             "call.answer" -> {
                 if (!CallControl.answer(this)) {
-                    b.send("call.answer.error", JSONObject().put("reason", "unsupported_on_device"))
+                    dispatch("call.answer.error", JSONObject().put("reason", "unsupported_on_device"))
                 }
             }
             "call.reject", "call.hangup" -> {
                 if (!CallControl.hangup(this)) {
-                    b.send("call.reject.error", JSONObject().put("reason", "unsupported_on_device"))
+                    dispatch("call.reject.error", JSONObject().put("reason", "unsupported_on_device"))
                 }
             }
             "call.speaker" -> {
@@ -189,7 +274,7 @@ class SyncService : Service(), BleSync.Listener {
 
     /** Tells the iPhone what the call console on this phone is currently doing. */
     private fun sendCallConsole(ok: Boolean) {
-        ble?.send(
+        dispatch(
             "call.console",
             JSONObject()
                 .put("ok", ok)
@@ -203,7 +288,7 @@ class SyncService : Service(), BleSync.Listener {
         when (state) {
             android.telephony.TelephonyManager.CALL_STATE_OFFHOOK -> {
                 callActive = true
-                ble?.send("call.console", JSONObject().put("ok", true).put("active", true)
+                dispatch("call.console", JSONObject().put("ok", true).put("active", true)
                     .put("speaker", CallControl.speakerOn(this)).put("muted", CallControl.isMuted(this)))
             }
             android.telephony.TelephonyManager.CALL_STATE_IDLE -> {
@@ -211,9 +296,9 @@ class SyncService : Service(), BleSync.Listener {
                     callActive = false
                     CallControl.setMute(this, false)
                     CallControl.setSpeaker(this, false)
-                    ble?.send("call.console", JSONObject().put("ok", true).put("active", false)
+                    dispatch("call.console", JSONObject().put("ok", true).put("active", false)
                         .put("speaker", false).put("muted", false))
-                    ble?.send("call.ended", JSONObject().put("number", number))
+                    dispatch("call.ended", JSONObject().put("number", number))
                 }
             }
         }
@@ -285,10 +370,16 @@ class SyncService : Service(), BleSync.Listener {
     }
 
     override fun onDestroy() {
+        watchdog.removeCallbacks(watchdogTask)
         try {
             smsReceiver?.let { unregisterReceiver(it) }
         } catch (_: Throwable) {
         }
+        try {
+            btReceiver?.let { unregisterReceiver(it) }
+        } catch (_: Throwable) {
+        }
+        btReceiver = null
         callMonitor?.stop()
         try {
             mmsObserver?.let { contentResolver.unregisterContentObserver(it) }
@@ -307,6 +398,9 @@ class SyncService : Service(), BleSync.Listener {
     companion object {
         const val ACTION_STOP = "com.simsync.app.action.STOP"
         private const val NOTIF_ID = 7
+        private const val WATCHDOG_MS = 60_000L
+        /** Larger payloads (attachment chunks, snapshots) are never parked offline. */
+        private const val OUTBOX_MAX_CHARS = 64_000
 
         fun start(ctx: Context) {
             ctx.startForegroundService(Intent(ctx, SyncService::class.java))

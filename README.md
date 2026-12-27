@@ -15,6 +15,10 @@ iPhone over a direct Bluetooth LE link — end-to-end encrypted, no server, no l
   streamed in base64 chunks on request (`mms.part.req` → `mms.part`); images are downscaled to 900 px JPEG
 - Group threads keep their Android thread id, senders and participants, so they arrive as one conversation
   on the iPhone; a reply goes out from this SIM to every participant (`sms.send` with `participants`)
+- While the iPhone is out of range, events are parked in a persistent outbox (`Outbox`) and delivered in
+  order when it returns; a watchdog re-arms BLE advertising every minute, on disconnect, and when
+  Bluetooth is switched back on. The foreground service is sticky, restarts on task removal, on boot and
+  after an update, and the app offers the battery-optimisation exemption so Doze does not pause it.
 
 ## Pairing
 

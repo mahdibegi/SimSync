@@ -144,8 +144,8 @@ fun MainScreen() {
                     Text(if (running) t("stop_sync") else t("start_sync"), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                 }
 
-                Spacer(Modifier.height(28.dp))
-                HorizontalDivider(color = Color(0xFF21262D))
+                Spacer(Modifier.height(20.dp))
+                KeepAliveCard(lang)
                 Spacer(Modifier.height(20.dp))
 
                 Text(t("pairing"), fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
